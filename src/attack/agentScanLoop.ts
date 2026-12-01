@@ -832,6 +832,80 @@ export async function runAgentScan(
             });
         };
 
+        type RedteamRoundResult = {
+            ran: boolean;
+            hasNewHighRisk: boolean;
+            addedCount: number;
+            justification?: string;
+            stopReason?: 'budget' | 'round-limit';
+        };
+
+        async function executeRedteamRound(finishAction: AgentScanFinishAction): Promise<RedteamRoundResult> {
+            const rtBudgetFraction = Math.max(
+                budget.costCapUsd > 0 ? costSpentUsd / budget.costCapUsd : 0,
+                wallClockMs > 0 ? (Date.now() - startTime) / wallClockMs : 0,
+            );
+            const rtDecision = shouldRunRedteam({
+                hasGrid: !!assuranceGrid,
+                redteamDone: assuranceRedteamDone,
+                rounds: assuranceRedteamRounds,
+                maxRounds: 4,
+                budgetFraction: rtBudgetFraction,
+            });
+            if (!rtDecision.run || !assuranceGrid) {
+                if (rtDecision.stopReason && assuranceGrid) {
+                    assuranceRedteamDone = true;
+                    assuranceGrid.redteamStopReason = rtDecision.stopReason;
+                    console.log(`[Agent Scan Loop] Red team skipped: ${rtDecision.stopReason} (${Math.round(rtBudgetFraction * 100)}% used).`);
+                }
+                return { ran: false, hasNewHighRisk: false, addedCount: 0, stopReason: rtDecision.stopReason };
+            }
+            const round = assuranceRedteamRounds + 1;
+            try {
+                const readRanges = targetDeliveredRanges().map(r => ({ startLine: r.start, endLine: r.end }));
+                const rtBody = {
+                    runId: startResp.runId,
+                    target: { filePath: target.filePath, language: target.language, fileContent: target.fileContent },
+                    inventory: assuranceGrid.inventory ?? {},
+                    cells: assuranceGrid.cells,
+                    scenarios: assuranceGrid.scenarios,
+                    notes: (finishAction.investigationNotes ?? []).map(n => ({ title: n.title, line: n.line, detail: n.detail })),
+                    findings: (finishAction.findings ?? []).map(f => ({ type: f.type, line: f.line, title: f.why?.slice(0, 120) })),
+                    readRanges,
+                    round,
+                };
+                const rtResp = await client.postJson<{ newCells?: unknown[]; newScenarios?: unknown[]; nothingMissed?: boolean; justification?: string; costUsd?: number }>('/agent/scan/assurance/redteam', rtBody, options.signal);
+                if (typeof rtResp.costUsd === 'number') costSpentUsd += rtResp.costUsd;
+                assuranceRedteamRounds = round;
+                assuranceGrid.redteamRounds = round;
+                const addedCells = assuranceGrid.addCells(rtResp.newCells ?? []);
+                assuranceGrid.addScenarios(rtResp.newScenarios ?? []);
+                const hasNewHighRisk = addedCells.some(id => {
+                    const c = assuranceGrid!.getCell(id);
+                    return c !== undefined && c.risk >= 4;
+                });
+                if (hasNewHighRisk && round < 4) {
+                    console.log(`[Agent Scan Loop] Red team round ${round}: added ${addedCells.length} cell(s) with high-risk gaps — reopening investigation.`);
+                    return { ran: true, hasNewHighRisk: true, addedCount: addedCells.length, justification: rtResp.justification };
+                }
+                assuranceRedteamDone = true;
+                if (!hasNewHighRisk) {
+                    assuranceGrid.redteamStopReason = 'no-new-high-risk-gaps';
+                    console.log(`[Agent Scan Loop] Red team round ${round}: no new high-risk gaps. ${rtResp.justification ?? ''}`);
+                } else {
+                    assuranceGrid.redteamStopReason = 'round-limit';
+                    console.log(`[Agent Scan Loop] Red team round ${round}: ${addedCells.length} new cell(s) (max rounds reached). ${rtResp.justification ?? ''}`);
+                }
+                return { ran: true, hasNewHighRisk, addedCount: addedCells.length, justification: rtResp.justification };
+            } catch (rtErr: any) {
+                const msg = rtErr?.message || String(rtErr);
+                assuranceRedteamDone = true;
+                assuranceGrid.addWarning(`Red team round ${round} failed: ${msg}`);
+                console.warn(`[Agent Scan Loop] Red team round ${round} failed: ${msg} — continuing without it.`);
+                return { ran: false, hasNewHighRisk: false, addedCount: 0 };
+            }
+        }
+
         while (true) {
             // Wall clock check
             if (Date.now() - startTime > wallClockMs) {
@@ -1386,6 +1460,18 @@ export async function runAgentScan(
                     investigationState.markCandidatesVerified();
                 }
 
+                if (isAssurance && assuranceGrid && scanState.finishAttempts === 1 && assuranceRedteamRounds === 0) {
+                    const earlyRt = await executeRedteamRound(action);
+                    if (earlyRt.ran && earlyRt.hasNewHighRisk) {
+                        const rtNote = `RED TEAM ROUND 1: ${earlyRt.addedCount} new cell(s) added. ${earlyRt.justification ?? 'Continue investigating the new cells.'}`;
+                        transcript.push({
+                            action: { type: 'system_event', eventType: 'finish_gate', message: rtNote } as any,
+                            observation: rtNote,
+                        });
+                        continue;
+                    }
+                }
+
                 // Evaluate the finish proposal through the hard finish gate
                 const schedDecision = schedulerDecision({
                     state: scanState,
@@ -1466,69 +1552,14 @@ export async function runAgentScan(
                 }
 
                 if (gateResult.accepted) {
-                    const rtBudgetFraction = Math.max(
-                        budget.costCapUsd > 0 ? costSpentUsd / budget.costCapUsd : 0,
-                        wallClockMs > 0 ? (Date.now() - startTime) / wallClockMs : 0,
-                    );
-                    const rtDecision = shouldRunRedteam({
-                        hasGrid: !!assuranceGrid,
-                        redteamDone: assuranceRedteamDone,
-                        rounds: assuranceRedteamRounds,
-                        maxRounds: 4,
-                        budgetFraction: rtBudgetFraction,
-                    });
-                    if (rtDecision.run && assuranceGrid) {
-                        const round = assuranceRedteamRounds + 1;
-                        try {
-                            const readRanges = targetDeliveredRanges().map(r => ({ startLine: r.start, endLine: r.end }));
-                            const rtBody = {
-                                runId: startResp.runId,
-                                target: { filePath: target.filePath, language: target.language, fileContent: target.fileContent },
-                                inventory: assuranceGrid.inventory ?? {},
-                                cells: assuranceGrid.cells,
-                                scenarios: assuranceGrid.scenarios,
-                                notes: (action.investigationNotes ?? []).map(n => ({ title: n.title, line: n.line, detail: n.detail })),
-                                findings: (action.findings ?? []).map(f => ({ type: f.type, line: f.line, title: f.why?.slice(0, 120) })),
-                                readRanges,
-                                round,
-                            };
-                            const rtResp = await client.postJson<{ newCells?: unknown[]; newScenarios?: unknown[]; nothingMissed?: boolean; justification?: string; costUsd?: number }>('/agent/scan/assurance/redteam', rtBody, options.signal);
-                            if (typeof rtResp.costUsd === 'number') costSpentUsd += rtResp.costUsd;
-                            assuranceRedteamRounds = round;
-                            assuranceGrid.redteamRounds = round;
-                            const addedCells = assuranceGrid.addCells(rtResp.newCells ?? []);
-                            assuranceGrid.addScenarios(rtResp.newScenarios ?? []);
-                            const hasNewHighRisk = addedCells.some(id => {
-                                const c = assuranceGrid!.getCell(id);
-                                return c !== undefined && c.risk >= 4;
-                            });
-                            if (hasNewHighRisk && round < 4) {
-                                console.log(`[Agent Scan Loop] Red team round ${round}: added ${addedCells.length} cell(s) with high-risk gaps — reopening investigation.`);
-                                const rtNote = `RED TEAM ROUND ${round}: ${addedCells.length} new cell(s) added. ${rtResp.justification ?? 'Continue investigating the new cells.'}`;
-                                transcript.push({
-                                    action: { type: 'system_event', eventType: 'finish_gate', message: rtNote } as any,
-                                    observation: rtNote,
-                                });
-                                continue;
-                            }
-                            assuranceRedteamDone = true;
-                            if (!hasNewHighRisk) {
-                                assuranceGrid.redteamStopReason = 'no-new-high-risk-gaps';
-                                console.log(`[Agent Scan Loop] Red team round ${round}: no new high-risk gaps. ${rtResp.justification ?? ''}`);
-                            } else {
-                                assuranceGrid.redteamStopReason = 'round-limit';
-                                console.log(`[Agent Scan Loop] Red team round ${round}: ${addedCells.length} new cell(s) (max rounds reached). ${rtResp.justification ?? ''}`);
-                            }
-                        } catch (rtErr: any) {
-                            const msg = rtErr?.message || String(rtErr);
-                            assuranceRedteamDone = true;
-                            assuranceGrid.addWarning(`Red team round ${round} failed: ${msg}`);
-                            console.warn(`[Agent Scan Loop] Red team round ${round} failed: ${msg} — continuing without it.`);
-                        }
-                    } else if (rtDecision.stopReason && assuranceGrid) {
-                        assuranceRedteamDone = true;
-                        assuranceGrid.redteamStopReason = rtDecision.stopReason;
-                        console.log(`[Agent Scan Loop] Red team skipped: ${rtDecision.stopReason} (${Math.round(rtBudgetFraction * 100)}% used).`);
+                    const lateRt = await executeRedteamRound(action);
+                    if (lateRt.ran && lateRt.hasNewHighRisk) {
+                        const rtNote = `RED TEAM ROUND ${assuranceRedteamRounds}: ${lateRt.addedCount} new cell(s) added. ${lateRt.justification ?? 'Continue investigating the new cells.'}`;
+                        transcript.push({
+                            action: { type: 'system_event', eventType: 'finish_gate', message: rtNote } as any,
+                            observation: rtNote,
+                        });
+                        continue;
                     }
                     trace.logRunCompleted('completed');
                     if (gateResult.mode === 'forced-incomplete') {
