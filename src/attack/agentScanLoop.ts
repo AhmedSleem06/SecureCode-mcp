@@ -81,7 +81,7 @@ import {
 } from './agentScanProtocol';
 import { closeAgentScanRun, capReasonSummary } from './agentScanCredits';
 import { hasStructureSupport } from '../project-map/capabilityRegistry';
-import { shouldRunRedteam } from '../assurance/redteamPolicy';
+import { shouldRunRedteam, redteamBudgetFraction } from '../assurance/redteamPolicy';
 
 export interface AgentScanOptions {
     budget?: Partial<AgentScanBudget>;
@@ -842,7 +842,14 @@ export async function runAgentScan(
 
         async function executeRedteamRound(finishAction: AgentScanFinishAction): Promise<RedteamRoundResult> {
             const rtBudgetFraction = Math.max(
-                budget.costCapUsd > 0 ? costSpentUsd / budget.costCapUsd : 0,
+                assuranceRedteamRounds === 0
+                    ? redteamBudgetFraction({
+                        costSpentUsd,
+                        costCapUsd: budget.costCapUsd,
+                        creditsUsed: serverBudget?.creditsUsed,
+                        maxCredits: serverBudget?.maxCredits,
+                    })
+                    : (budget.costCapUsd > 0 ? costSpentUsd / budget.costCapUsd : 0),
                 wallClockMs > 0 ? (Date.now() - startTime) / wallClockMs : 0,
             );
             const rtDecision = shouldRunRedteam({

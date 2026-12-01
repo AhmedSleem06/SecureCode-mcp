@@ -1,6 +1,19 @@
 export const REDTEAM_FIRST_ROUND_MIN_REMAINING = 0.1;
 export const REDTEAM_LATER_ROUNDS_MAX_USED = 0.75;
 
+export function redteamBudgetFraction(input: {
+    costSpentUsd: number;
+    costCapUsd: number;
+    creditsUsed?: number;
+    maxCredits?: number;
+}): number {
+    const perCreditCap = input.creditsUsed && input.creditsUsed > 0 ? input.costCapUsd / input.creditsUsed : 0;
+    const reachableCap = perCreditCap > 0 && input.maxCredits && input.maxCredits > input.creditsUsed!
+        ? perCreditCap * input.maxCredits
+        : input.costCapUsd;
+    return reachableCap > 0 ? input.costSpentUsd / reachableCap : 0;
+}
+
 export function shouldRunRedteam(input: {
     hasGrid: boolean;
     redteamDone: boolean;

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { shouldRunRedteam, REDTEAM_FIRST_ROUND_MIN_REMAINING, REDTEAM_LATER_ROUNDS_MAX_USED } from '../src/assurance/redteamPolicy';
+import { shouldRunRedteam, redteamBudgetFraction, REDTEAM_FIRST_ROUND_MIN_REMAINING, REDTEAM_LATER_ROUNDS_MAX_USED } from '../src/assurance/redteamPolicy';
 
 describe('shouldRunRedteam', () => {
     it('round 0 at 80% budget used → run (new: depends cells no longer block)', () => {
@@ -54,5 +54,19 @@ describe('shouldRunRedteam', () => {
     it('round 0 at 89% → run', () => {
         const result = shouldRunRedteam({ hasGrid: true, redteamDone: false, rounds: 0, maxRounds: 4, budgetFraction: 0.89 });
         expect(result.run).toBe(true);
+    });
+});
+
+describe('redteamBudgetFraction', () => {
+    it('measures spend against the cap the scan can still extend to, not the current cap', () => {
+        const f = redteamBudgetFraction({ costSpentUsd: 1.7, costCapUsd: 2.28, creditsUsed: 20, maxCredits: 60 });
+        expect(f).toBeCloseTo(1.7 / 6.84, 3);
+        expect(shouldRunRedteam({ hasGrid: true, redteamDone: false, rounds: 0, maxRounds: 4, budgetFraction: f }).run).toBe(true);
+    });
+    it('uses the current cap when no credit information is available (correct behaviour still passes)', () => {
+        expect(redteamBudgetFraction({ costSpentUsd: 1, costCapUsd: 2 })).toBe(0.5);
+    });
+    it('uses the current cap when the scan is already at its credit maximum', () => {
+        expect(redteamBudgetFraction({ costSpentUsd: 3, costCapUsd: 4, creditsUsed: 60, maxCredits: 60 })).toBe(0.75);
     });
 });
