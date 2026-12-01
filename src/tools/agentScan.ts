@@ -77,11 +77,19 @@ const DEEP_SCAN_APPROVAL_PROMPT_TIMEOUT_MS = 10 * 60 * 1000;
 const NOT_TESTED_NO_APPROVAL = 'not tested (no approval)';
 const NOT_TESTED_SUMMARY = 'Attack tests were not run (approval not given); checklist items are reviewed, not tested.';
 
+interface ProvenFindingAiReview {
+    status: 'reviewed' | 'not-reviewed' | 'unknown';
+    reason?: string;
+    verdict?: 'confirmed' | 'overrated' | 'not_reachable' | 'unsure';
+}
+
 interface ProvenFinding extends AgentScanFinding {
     proven: 'PROVEN' | 'UNPROVEN' | 'INCONCLUSIVE' | 'NOT_REPRODUCIBLE' | 'SKIPPED';
     provenReason?: string;
     evidenceLevel?: string;
     originalConfidence?: number;
+    originalSeverity?: string;
+    aiReview?: ProvenFindingAiReview;
     verificationLevel?: VerificationLevel;
     fixStatus?: 'available' | 'fix-generated' | 'fix-denied' | 'fix-error'
         | 'fix-verified-closed' | 'fix-still-vulnerable'
@@ -1258,6 +1266,28 @@ async function scanTarget(
                 provenFindings,
                 (cellId) => grid.getCell(cellId)?.risk,
             );
+            if (merged.length > 0 && scanRunId) {
+                try {
+                    const attackCellNotes = (attackOutcome.exploitedFindings ?? [])
+                        .map(ef => grid.getCell(ef.cellId)?.note)
+                        .filter((n): n is string => !!n);
+                    const reviewCost = await reviewAttackTestFindings({
+                        client,
+                        runId: scanRunId,
+                        filePath: filePath || 'inline-code',
+                        language,
+                        code,
+                        findings: merged.map(m => m.target),
+                        investigationNotes: (agentResult.investigationNotes ?? []).map((n: any) => ({ title: n.title, detail: n.detail })),
+                        cellNotes: attackCellNotes.length > 0 ? attackCellNotes : undefined,
+                    });
+                    if (reviewCost.costUsd > 0) {
+                        verifyTracker.costSpentUsd += reviewCost.costUsd;
+                    }
+                } catch (reviewErr: any) {
+                    grid.addWarning(`Attack finding review failed: ${reviewErr?.message || reviewErr}`);
+                }
+            }
             for (const { target, scenarioEvidence } of merged) {
 
                 if (verifyTracker.canAttemptFinding() && !abortSignal?.aborted) {
@@ -1449,6 +1479,71 @@ export function countReviews(findings: { aiReview?: { status?: string } }[]): { 
         else counts.unknown++;
     }
     return counts;
+}
+
+export async function reviewAttackTestFindings(opts: {
+    client: ApiClient;
+    runId: string;
+    filePath: string;
+    language: string;
+    code: string;
+    findings: ProvenFinding[];
+    investigationNotes?: { title: string; detail: string }[];
+    cellNotes?: string[];
+}): Promise<{ costUsd: number }> {
+    const unreviewed = opts.findings.filter(f => f.aiReview?.status === 'not-reviewed');
+    if (unreviewed.length === 0) return { costUsd: 0 };
+
+    const batch = unreviewed.slice(0, 20);
+    const findingsPayload = batch.map((f, i) => ({
+        index: i,
+        line: f.line,
+        type: f.type,
+        severity: f.severity,
+        why: f.why,
+        ...(f.provenReason ? { provenReason: f.provenReason } : {}),
+        ...(f.evidence ? { scenario: { steps: [f.evidence] } } : {}),
+    }));
+    const context: Record<string, unknown> = {};
+    if (opts.investigationNotes && opts.investigationNotes.length > 0) {
+        context.notes = opts.investigationNotes.map(n => `${n.title}: ${n.detail}`);
+    }
+    if (opts.cellNotes && opts.cellNotes.length > 0) {
+        context.cellNotes = opts.cellNotes;
+    }
+
+    const resp = await opts.client.postJson<{
+        reviews: { findingIndex: number; verdict: 'confirmed' | 'overrated' | 'not_reachable' | 'unsure'; suggestedSeverity: string; reason: string }[];
+        overallAssessment: string;
+        costUsd: number;
+    }>('/agent/scan/assurance/review', {
+        runId: opts.runId,
+        target: { filePath: opts.filePath, language: opts.language, fileContent: opts.code },
+        findings: findingsPayload,
+        ...(Object.keys(context).length > 0 ? { context } : {}),
+    });
+
+    const toFindingSeverity = (s: string): 'critical' | 'high' | 'medium' | 'low' =>
+        s === 'critical' || s === 'high' || s === 'medium' ? s : 'low';
+    for (const rev of resp.reviews ?? []) {
+        const finding = batch[rev.findingIndex];
+        if (!finding) continue;
+        finding.aiReview = { status: 'reviewed', verdict: rev.verdict, reason: rev.reason };
+        if (rev.verdict === 'overrated') {
+            finding.originalSeverity = finding.severity;
+            finding.severity = toFindingSeverity(rev.suggestedSeverity);
+        } else if (rev.verdict === 'not_reachable') {
+            finding.originalSeverity = finding.severity;
+            finding.severity = 'low';
+            if (!finding.openQuestions) finding.openQuestions = [];
+            finding.openQuestions.push(rev.reason);
+        } else if (rev.verdict === 'unsure') {
+            if (!finding.openQuestions) finding.openQuestions = [];
+            finding.openQuestions.push(rev.reason);
+        }
+    }
+
+    return { costUsd: resp.costUsd ?? 0 };
 }
 
 export function mergeExploitedIntoFindings(
