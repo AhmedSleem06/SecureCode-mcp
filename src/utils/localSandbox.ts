@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import { spawn, spawnSync, type ChildProcess } from 'child_process';
+import { pathToFileURL } from 'url';
 import type { SandboxBackend, SandboxExecuteOptions, SandboxExecuteResult } from './verificationSandbox';
 import { fileExtFor, parseVerdictCommandMode, bundleScript, discoverAncestorNodeModules } from './verificationSandbox';
 
@@ -451,7 +452,10 @@ export class LocalSandbox implements SandboxBackend {
                 fs.writeFileSync(srcTest, opts.script || '', 'utf8');
                 srcCleanup.push(srcTest);
 
-                const tb = bundleScript(srcTest, opts.workspaceRoot, srcScDir);
+                const localMapper = (p: string, kind: string) =>
+                    kind.startsWith('require') ? p : pathToFileURL(p).href;
+
+                const tb = await bundleScript(srcTest, opts.workspaceRoot, srcScDir, localMapper);
                 if (!tb.ok) {
                     return { verdict: 'error', output: `TypeScript bundle failed: ${tb.error}`, exitCode: -1, backend: 'local/reduced' };
                 }
@@ -465,7 +469,7 @@ export class LocalSandbox implements SandboxBackend {
                     fs.writeFileSync(srcSetup, opts.setupScript, 'utf8');
                     srcCleanup.push(srcSetup);
 
-                    const sb = bundleScript(srcSetup, opts.workspaceRoot, srcScDir);
+                    const sb = await bundleScript(srcSetup, opts.workspaceRoot, srcScDir, localMapper);
                     if (!sb.ok) {
                         return { verdict: 'error', output: `TypeScript setup bundle failed: ${sb.error}`, exitCode: -1, backend: 'local/reduced' };
                     }

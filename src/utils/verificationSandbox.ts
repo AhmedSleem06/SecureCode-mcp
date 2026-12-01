@@ -38,6 +38,7 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
+import { isBuiltin } from 'module';
 import { spawn, spawnSync, type ChildProcess } from 'child_process';
 import { LocalSandbox } from './localSandbox';
 import { COMPILED_LANG_RUNNERS, COMPILED_LANG_TIMEOUT_MS, isCompiledLangRunner } from './runnerKinds';
@@ -154,7 +155,63 @@ function outputNeedsRequire(output: string): boolean {
     return false;
 }
 
+export function workspaceResolvePlugin(
+    workspaceRoot: string,
+    toRuntimePath: (hostPath: string, kind: string) => string | null,
+): import('esbuild').Plugin {
+    const root = fs.realpathSync(workspaceRoot);
+    const insideWorkspaceSource = (p: string) => {
+        const rel = path.relative(root, p);
+        return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel) && !rel.split(path.sep).includes('node_modules');
+    };
+    const isBare = (spec: string) =>
+        !spec.startsWith('.') && !path.isAbsolute(spec) && !/^[A-Za-z]:[\\/]/.test(spec) && !spec.startsWith('node:') && !isBuiltin(spec);
+    return {
+        name: 'securecode-workspace-resolve',
+        setup(build) {
+            build.onResolve({ filter: /.*/ }, async (args) => {
+                if (args.pluginData?.scResolving || !isBare(args.path)) return undefined;
+                const r = await build.resolve(args.path, {
+                    kind: args.kind,
+                    resolveDir: args.resolveDir,
+                    importer: args.importer,
+                    pluginData: { scResolving: true },
+                });
+                if (r.errors.length > 0 || !r.path) return { path: args.path, external: true };
+                let real: string;
+                try { real = fs.realpathSync(r.path); } catch { return { path: args.path, external: true }; }
+                if (insideWorkspaceSource(real)) return { path: real };
+                const mapped = toRuntimePath(real, args.kind);
+                return { path: mapped ?? args.path, external: true };
+            });
+        },
+    };
+}
+
 export function bundleScript(
+    scriptPath: string,
+    workspaceRoot: string,
+    outDir?: string,
+): BundleResult;
+export function bundleScript(
+    scriptPath: string,
+    workspaceRoot: string,
+    outDir: string | undefined,
+    toRuntimePath: (hostPath: string, kind: string) => string | null,
+): Promise<BundleResult>;
+export function bundleScript(
+    scriptPath: string,
+    workspaceRoot: string,
+    outDir?: string,
+    toRuntimePath?: (hostPath: string, kind: string) => string | null,
+): BundleResult | Promise<BundleResult> {
+    if (toRuntimePath) {
+        return bundleScriptAsync(scriptPath, workspaceRoot, outDir, toRuntimePath);
+    }
+    return bundleScriptSync(scriptPath, workspaceRoot, outDir);
+}
+
+function bundleScriptSync(
     scriptPath: string,
     workspaceRoot: string,
     outDir?: string,
@@ -177,13 +234,85 @@ export function bundleScript(
         const baseName = path.basename(scriptPath, path.extname(scriptPath));
         const outFile = path.join(writeDir, `${baseName}.bundle-${Date.now()}.mjs`);
 
-        esbuild.buildSync({
+        const buildOptions: import('esbuild').BuildOptions = {
             entryPoints: [scriptPath],
             bundle: true,
             platform: 'node',
             format: 'esm',
             target: 'node20',
             packages: 'external',
+            sourcemap: 'inline',
+            outfile: outFile,
+            absWorkingDir: workspaceRoot,
+            logLevel: 'silent',
+        };
+
+        esbuild.buildSync(buildOptions);
+
+        if (!fs.existsSync(outFile)) {
+            return { ok: false, error: 'esbuild produced no output file' };
+        }
+
+        let outputCode = fs.readFileSync(outFile, 'utf8');
+
+        const requireBanner = 'import { createRequire as __scCR } from "node:module"; const require = __scCR(import.meta.url);';
+        const addRequireBanner = !srcNeedsBanner && outputNeedsRequire(outputCode)
+            ? !needsBanner(outputCode, 'require') ? false : true
+            : srcNeedsBanner;
+
+        const bannerLines: string[] = [];
+        if (addRequireBanner || (outputNeedsRequire(outputCode) && !(/(?:const|let|var|function)\s+require\b/.test(outputCode)))) {
+            bannerLines.push(requireBanner);
+        }
+        if (dirnameNeeded || needsBanner(outputCode, '__dirname')) {
+            bannerLines.push('import { fileURLToPath as __scFU } from "node:url"; import { dirname as __scDN } from "node:path"; const __filename = __scFU(import.meta.url); const __dirname = __scDN(__filename);');
+        } else if (filenameNeeded || needsBanner(outputCode, '__filename')) {
+            bannerLines.push('import { fileURLToPath as __scFU } from "node:url"; const __filename = __scFU(import.meta.url);');
+        }
+
+        if (bannerLines.length > 0) {
+            outputCode = bannerLines.join('\n') + '\n' + outputCode;
+            fs.writeFileSync(outFile, outputCode, 'utf8');
+        }
+
+        return { ok: true, outPath: outFile, code: outputCode };
+    } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return { ok: false, error: `esbuild bundle failed: ${msg.slice(0, 500)}` };
+    }
+}
+
+async function bundleScriptAsync(
+    scriptPath: string,
+    workspaceRoot: string,
+    outDir: string | undefined,
+    toRuntimePath: (hostPath: string, kind: string) => string | null,
+): Promise<BundleResult> {
+    try {
+        const esbuild: typeof import('esbuild') = require('esbuild');
+        const src = fs.readFileSync(scriptPath, 'utf8');
+
+        const srcNeedsBanner = needsBanner(src, 'require');
+
+        let dirnameNeeded = false;
+        let filenameNeeded = false;
+        if (needsBanner(src, '__dirname')) {
+            dirnameNeeded = true;
+        } else if (needsBanner(src, '__filename')) {
+            filenameNeeded = true;
+        }
+
+        const writeDir = outDir || path.dirname(scriptPath);
+        const baseName = path.basename(scriptPath, path.extname(scriptPath));
+        const outFile = path.join(writeDir, `${baseName}.bundle-${Date.now()}.mjs`);
+
+        await esbuild.build({
+            entryPoints: [scriptPath],
+            bundle: true,
+            platform: 'node',
+            format: 'esm',
+            target: 'node20',
+            plugins: [workspaceResolvePlugin(workspaceRoot, toRuntimePath)],
             sourcemap: 'inline',
             outfile: outFile,
             absWorkingDir: workspaceRoot,
@@ -735,8 +864,23 @@ class DockerSandbox implements SandboxBackend {
             let testFile = srcTestFile;
             let setupFile = srcSetupFile;
 
+            const ancestors = discoverAncestorNodeModules(opts.workspaceRoot);
+            const depInfo = buildDockerMountsForDeps(opts.workspaceRoot, ancestors.dirs);
+
             if (needsBundle) {
-                const tb = bundleScript(srcTestFile, opts.workspaceRoot, sandboxDir);
+                const wsNorm = path.resolve(opts.workspaceRoot);
+                const mountedRoots = [wsNorm, ...ancestors.dirs];
+                const isInsideMounted = (p: string) => {
+                    const resolved = path.resolve(p);
+                    return mountedRoots.some(root => {
+                        const rel = path.relative(root, resolved);
+                        return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+                    } ) || mountedRoots.includes(resolved);
+                };
+                const dockerMapper = (p: string, _kind: string) =>
+                    isInsideMounted(p) ? depInfo.toContainerPath(p) : null;
+
+                const tb = await bundleScript(srcTestFile, opts.workspaceRoot, sandboxDir, dockerMapper);
                 if (!tb.ok) {
                     return { verdict: 'error', output: `TypeScript bundle failed: ${tb.error}`, exitCode: -1, backend: this.name };
                 }
@@ -744,7 +888,7 @@ class DockerSandbox implements SandboxBackend {
                 cleanupFiles.push(testFile);
 
                 if (srcSetupFile) {
-                    const sb = bundleScript(srcSetupFile, opts.workspaceRoot, sandboxDir);
+                    const sb = await bundleScript(srcSetupFile, opts.workspaceRoot, sandboxDir, dockerMapper);
                     if (!sb.ok) {
                         return { verdict: 'error', output: `TypeScript setup bundle failed: ${sb.error}`, exitCode: -1, backend: this.name };
                     }
@@ -762,9 +906,6 @@ class DockerSandbox implements SandboxBackend {
                     backend: this.name,
                 };
             }
-
-            const ancestors = discoverAncestorNodeModules(opts.workspaceRoot);
-            const depInfo = buildDockerMountsForDeps(opts.workspaceRoot, ancestors.dirs);
 
             const containerTestPath = depInfo.toContainerPath(testFile);
             const containerSetupPath = setupFile ? depInfo.toContainerPath(setupFile) : '';
