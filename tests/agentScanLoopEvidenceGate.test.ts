@@ -167,6 +167,35 @@ describe('evaluateFinishGate — evidence mode', () => {
         expect(half.reasons.map(r => r.code)).toContain('high-priority-unread-range');
     });
 
+    it('an unread security-relevant range rejects once in evidence mode, then becomes a coverage gap', () => {
+        const fileContent = linesContent(400, { 300: 'const token = req.headers.authorization;' });
+        const second = evaluateFinishGate({
+            ...gateInput({
+                fileContent,
+                gateMode: 'evidence',
+                evidenceGate: evidenceGate({ deliveredRanges: [{ start: 1, end: 200 }], targetRange: { start: 1, end: 400 } }),
+            }),
+            unreadRangeRejections: 1,
+        } as any);
+        expect(second.accepted).toBe(true);
+        expect(second.reasons.map(r => r.code)).not.toContain('high-priority-unread-range');
+        expect(second.coverageGaps.some(g => g.title.startsWith('Unread high-priority range'))).toBe(true);
+    });
+
+    it('keeps rejecting the unread range while the investigation floor also fires (correct behaviour still passes)', () => {
+        const fileContent = linesContent(400, { 300: 'if (password === stored) return issueToken(user);' });
+        const result = evaluateFinishGate({
+            ...gateInput({
+                fileContent,
+                gateMode: 'evidence',
+                evidenceGate: evidenceGate({ deliveredRanges: [{ start: 1, end: 50 }], targetRange: { start: 1, end: 400 } }),
+            }),
+            unreadRangeRejections: 1,
+        } as any);
+        expect(result.accepted).toBe(false);
+        expect(result.reasons.map(r => r.code)).toEqual(expect.arrayContaining(['investigation-floor', 'high-priority-unread-range']));
+    });
+
     it('rejects open leads once, then accepts', () => {
         const leads = [lead('L1', 'settings write not owner-gated', 40), lead('L2', 'already a note', 12, 'note')];
         const first = evaluateFinishGate(gateInput({ gateMode: 'evidence', evidenceGate: evidenceGate({ currentLeads: leads }) }) as any);

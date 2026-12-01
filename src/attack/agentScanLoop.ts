@@ -17,7 +17,7 @@
  *   3. return result
  */
 
-import { ApiClient, describeApiError } from '../api/client';
+import { ApiClient, ApiClientError, describeApiError } from '../api/client';
 import type { ServerContext } from '../mcp/types';
 import { executeAction, executeReadFileAction, executeFlowAction, createRunTestsRefusalTracker, type ExecuteActionOptions, type RunTestsRefusalTracker } from './agentScanExecutor';
 import { AgentTraceLogger } from './agentTrace';
@@ -81,6 +81,7 @@ import {
 } from './agentScanProtocol';
 import { closeAgentScanRun, capReasonSummary } from './agentScanCredits';
 import { hasStructureSupport } from '../project-map/capabilityRegistry';
+import { shouldRunRedteam } from '../assurance/redteamPolicy';
 
 export interface AgentScanOptions {
     budget?: Partial<AgentScanBudget>;
@@ -274,6 +275,8 @@ export async function runAgentScan(
         let assuranceRedteamRounds = 0;
         const assuranceWarnings: string[] = [];
         let doneRuleRejections = 0;
+        let weakCellRejections = 0;
+        let unreadRangeRejections = 0;
 
         if (isAssurance && !hasStructureSupport(target.language || target.filePath)) {
             isAssurance = false;
@@ -957,7 +960,7 @@ export async function runAgentScan(
 
             let stepResp: AgentScanStepResponse;
             try {
-                const stepRespRaw = await client.postJson<AgentStepResponse>('/agent/scan/step', stepReq, options.signal);
+                const stepRespRaw = await postStepWithLeaseRetry(client, stepReq, options.signal, stepsTaken + 1);
                 const stepValidation = validateStepResponse(stepRespRaw);
                 if (!stepValidation.ok) {
                     // Wire-level malformed response. Don't execute the
@@ -1425,11 +1428,13 @@ export async function runAgentScan(
                             doneRuleRejections,
                         },
                     } : {}),
+                    unreadRangeRejections,
                     ...(assuranceGrid ? {
                         assuranceGate: {
                             problems: assuranceGrid.gateProblems(assuranceScope),
                             isFullyClosed: assuranceGrid.isFullyClosed(assuranceScope),
                             redteamDone: assuranceRedteamDone,
+                            weakCellRejections,
                         },
                     } : {}),
                 });
@@ -1442,6 +1447,8 @@ export async function runAgentScan(
                 if (!gateResult.accepted) {
                     if (gateResult.reasons.some(r => r.code === 'open-leads')) openLeadsRejectedOnce = true;
                     if (gateResult.reasons.some(r => r.code === 'connected-file-unread' || r.code === 'high-risk-cell-no-evidence')) doneRuleRejections++;
+                    if (gateResult.reasons.some(r => r.code === 'assurance-weak-cell')) weakCellRejections++;
+                    if (gateResult.reasons.some(r => r.code === 'high-priority-unread-range')) unreadRangeRejections++;
                     trackFinishRejection(finishLoop, gateResult.reasons, candidateStore.getActive().length);
                     if (finishLoopEscaped(finishLoop)) {
                         const loopNote = `[FINISH GATE LOOP DETECTED] The same gate reasons have now rejected ${finishLoop.rejections} consecutive finishes. Accepting this finish as forced-incomplete — unresolved items are recorded as coverage gaps instead of looping to the wall clock.`;
@@ -1459,16 +1466,18 @@ export async function runAgentScan(
                 }
 
                 if (gateResult.accepted) {
-                    if (assuranceGrid && assuranceGrid.isFullyClosed(assuranceScope) && !assuranceRedteamDone && assuranceRedteamRounds < 4) {
-                        const budgetFraction = Math.max(
-                            budget.costCapUsd > 0 ? costSpentUsd / budget.costCapUsd : 0,
-                            wallClockMs > 0 ? (Date.now() - startTime) / wallClockMs : 0,
-                        );
-                        if (budgetFraction >= 0.75) {
-                            assuranceRedteamDone = true;
-                            assuranceGrid.redteamStopReason = 'budget';
-                            console.log(`[Agent Scan Loop] Red team skipped: ≥75% of budget used (${Math.round(budgetFraction * 100)}%).`);
-                        } else {
+                    const rtBudgetFraction = Math.max(
+                        budget.costCapUsd > 0 ? costSpentUsd / budget.costCapUsd : 0,
+                        wallClockMs > 0 ? (Date.now() - startTime) / wallClockMs : 0,
+                    );
+                    const rtDecision = shouldRunRedteam({
+                        hasGrid: !!assuranceGrid,
+                        redteamDone: assuranceRedteamDone,
+                        rounds: assuranceRedteamRounds,
+                        maxRounds: 4,
+                        budgetFraction: rtBudgetFraction,
+                    });
+                    if (rtDecision.run && assuranceGrid) {
                         const round = assuranceRedteamRounds + 1;
                         try {
                             const readRanges = targetDeliveredRanges().map(r => ({ startLine: r.start, endLine: r.end }));
@@ -1516,9 +1525,10 @@ export async function runAgentScan(
                             assuranceGrid.addWarning(`Red team round ${round} failed: ${msg}`);
                             console.warn(`[Agent Scan Loop] Red team round ${round} failed: ${msg} — continuing without it.`);
                         }
-                        }
-                    } else if (assuranceGrid) {
+                    } else if (rtDecision.stopReason && assuranceGrid) {
                         assuranceRedteamDone = true;
+                        assuranceGrid.redteamStopReason = rtDecision.stopReason;
+                        console.log(`[Agent Scan Loop] Red team skipped: ${rtDecision.stopReason} (${Math.round(rtBudgetFraction * 100)}% used).`);
                     }
                     trace.logRunCompleted('completed');
                     if (gateResult.mode === 'forced-incomplete') {
@@ -2488,3 +2498,18 @@ function describeAction(action: AgentScanAction): string {
 // Local type alias to avoid importing from api/types (which uses a different
 // AgentScanStepResponse shape — the one here is the same as agentScanProtocol).
 type AgentStepResponse = AgentScanStepResponse;
+
+const STEP_IN_PROGRESS_RETRY_DELAYS_MS = [5_000, 15_000, 30_000];
+
+async function postStepWithLeaseRetry(client: ApiClient, stepReq: unknown, signal: AbortSignal | undefined, stepNumber: number): Promise<AgentStepResponse> {
+    for (let attempt = 0; ; attempt++) {
+        try {
+            return await client.postJson<AgentStepResponse>('/agent/scan/step', stepReq, signal);
+        } catch (err) {
+            const delay = STEP_IN_PROGRESS_RETRY_DELAYS_MS[attempt];
+            if (!(err instanceof ApiClientError && err.status === 409 && err.apiCode === 'STEP_IN_PROGRESS') || delay === undefined) throw err;
+            console.warn(`[Agent Scan Loop] Step ${stepNumber}: 409 STEP_IN_PROGRESS — waiting ${delay / 1000}s, then sending the same request again.`);
+            await new Promise(resolve => setTimeout(resolve, delay));
+        }
+    }
+}

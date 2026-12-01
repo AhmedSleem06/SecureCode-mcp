@@ -658,3 +658,34 @@ describe('Finish Gate — Fix D: actor+effect from finding text', () => {
     });
 });
 
+describe('Finish Gate — high-priority-unread-range reject-once then gap (checklist mode)', () => {
+    const content = Array.from({ length: 100 }, (_, i) => (i === 49 ? 'const token = session.authenticate(req)' : `line ${i + 1}`)).join('\n');
+
+    it('first finish with unread security-relevant code → REJECTED (correct behaviour still passes)', () => {
+        const investigation = new InvestigationState();
+        investigation.setRequiredSteps(['initial-read']);
+        investigation.recordActualRead('test.ts', 1, 30, 100, false);
+        const input = makeInput({
+            investigation,
+            target: { filePath: 'test.ts', fileContent: content },
+        });
+        const result = evaluateFinishGate(input);
+        expect(result.accepted).toBe(false);
+        expect(result.reasons.some(r => r.code === 'high-priority-unread-range')).toBe(true);
+    });
+
+    it('second finish with unreadRangeRejections: 1 → ACCEPTED with coverage gap', () => {
+        const investigation = new InvestigationState();
+        investigation.setRequiredSteps(['initial-read']);
+        investigation.recordActualRead('test.ts', 1, 30, 100, false);
+        const input = makeInput({
+            investigation,
+            target: { filePath: 'test.ts', fileContent: content },
+            unreadRangeRejections: 1,
+        });
+        const result = evaluateFinishGate(input);
+        expect(result.reasons.filter(r => r.code === 'high-priority-unread-range')).toHaveLength(0);
+        expect(result.coverageGaps?.some(g => g.title.includes('Unread high-priority range'))).toBe(true);
+    });
+});
+

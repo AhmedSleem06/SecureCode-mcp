@@ -285,10 +285,14 @@ export class GridState {
     counts(scope?: Set<string>): AssuranceCounts {
         const cells = this.cellsIn(scope);
         const n = (s: GridCell['status']) => cells.filter(c => c.status === s).length;
+        const safeCells = cells.filter(c => c.status === 'safe');
         return {
             total: cells.length,
             open: n('open'),
             safe: n('safe'),
+            safeTested: safeCells.filter(c => c.closure === 'tested').length,
+            safeTraced: safeCells.filter(c => c.closure === 'traced').length,
+            safeReasoning: safeCells.filter(c => c.closure !== 'tested' && c.closure !== 'traced').length,
             vulnerable: n('vulnerable'),
             notApplicable: n('not-applicable'),
             untestable: n('untestable'),

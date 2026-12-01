@@ -182,6 +182,9 @@ export interface AssuranceCounts {
     total: number;
     open: number;
     safe: number;
+    safeTested: number;
+    safeTraced: number;
+    safeReasoning: number;
     vulnerable: number;
     notApplicable: number;
     untestable: number;

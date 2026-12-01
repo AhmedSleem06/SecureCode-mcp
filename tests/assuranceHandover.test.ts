@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { GridState } from '../src/assurance/gridState';
 import { selectAssuranceScenarios } from '../src/assurance/attackTests';
-import type { GridCell, Scenario } from '../src/attack/agentScanProtocol';
+import type { GridCell, Scenario, AssuranceCounts } from '../src/attack/agentScanProtocol';
 
 function cell(id: string, risk: GridCell['risk'], overrides: Partial<GridCell> = {}): GridCell {
     return { id, entryId: 'e1', inputId: 'i1', targetId: 's1', attackType: 'idor', title: `cell ${id}`, risk, source: 'seed', status: 'open', ...overrides };
@@ -85,5 +85,62 @@ describe('assurance hand-over: API plan → GridState → selectAssuranceScenari
         const grid = new GridState(cells, scenarios);
         const selected = selectAssuranceScenarios(grid.cells, grid.scenarios, 10);
         expect(selected).toHaveLength(0);
+    });
+});
+
+describe('counts: safe split by closure (Task 9)', () => {
+    it('reports safeTested, safeTraced, safeReasoning for mixed safe cells', () => {
+        const cells = [
+            cell('c1', 4, { status: 'safe', closure: 'tested' }),
+            cell('c2', 3, { status: 'safe', closure: 'traced' }),
+            cell('c3', 3, { status: 'safe', closure: 'traced' }),
+            cell('c4', 5, { status: 'safe', closure: 'reasoning' }),
+            cell('c5', 5, { status: 'safe', closure: 'reasoning' }),
+            cell('c6', 2, { status: 'safe', closure: 'reasoning' }),
+            cell('c7', 4, { status: 'vulnerable' }),
+        ];
+        const grid = new GridState(cells, []);
+        const c = grid.counts();
+        expect(c.safe).toBe(6);
+        expect(c.safeTested).toBe(1);
+        expect(c.safeTraced).toBe(2);
+        expect(c.safeReasoning).toBe(3);
+        expect(c.vulnerable).toBe(1);
+        expect(c.total).toBe(7);
+    });
+
+    it('all zero when no safe cells (correct behaviour still passes)', () => {
+        const cells = [
+            cell('c1', 4, { status: 'open' }),
+            cell('c2', 3, { status: 'vulnerable' }),
+        ];
+        const grid = new GridState(cells, []);
+        const c = grid.counts();
+        expect(c.safe).toBe(0);
+        expect(c.safeTested).toBe(0);
+        expect(c.safeTraced).toBe(0);
+        expect(c.safeReasoning).toBe(0);
+    });
+
+    it('toResult includes the split counts', () => {
+        const cells = [
+            cell('c1', 4, { status: 'safe', closure: 'tested' }),
+            cell('c2', 3, { status: 'safe', closure: 'traced' }),
+        ];
+        const grid = new GridState(cells, []);
+        const result = grid.toResult();
+        expect(result.counts.safeTested).toBe(1);
+        expect(result.counts.safeTraced).toBe(1);
+        expect(result.counts.safeReasoning).toBe(0);
+    });
+
+    it('redteamStopReason is carried through toResult', () => {
+        const cells = [cell('c1', 3, { status: 'safe', closure: 'traced' })];
+        const grid = new GridState(cells, []);
+        grid.redteamRounds = 2;
+        grid.redteamStopReason = 'budget';
+        const result = grid.toResult();
+        expect(result.redteamStopReason).toBe('budget');
+        expect(result.redteamRounds).toBe(2);
     });
 });

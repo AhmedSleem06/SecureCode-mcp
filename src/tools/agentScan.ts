@@ -375,7 +375,9 @@ async function toolAgentScanBody(ctx: ServerContext, args: any, runCloser: Agent
     let falsePositives: Array<{ findingType: string; evidenceHash: string }> = [];
     try {
         const memory = loadAgentMemory(ctx.workspaceRoot);
-        workspaceMemory = formatMemoryForPrompt(memory) || undefined;
+        const toMemoryPath = (p: string) => (path.isAbsolute(p) ? path.relative(ctx.workspaceRoot, p) : p).replace(/\\/g, '/');
+        const memoryFiles = filePath ? [filePath, ...relatedFiles.map((rf: any) => rf.filePath).filter(Boolean)].map(toMemoryPath) : undefined;
+        workspaceMemory = formatMemoryForPrompt(memory, memoryFiles ? { files: memoryFiles } : {}) || undefined;
         falsePositives = memory.falsePositives.map(fp => ({ findingType: fp.findingType, evidenceHash: fp.evidenceHash }));
         memoryFingerprint = computeMemoryFingerprint(falsePositives);
         if (filePath) {
@@ -1195,6 +1197,7 @@ async function scanTarget(
     if (assuranceData && assuranceData.cells && assuranceData.cells.length > 0) {
         const grid = new GridState(assuranceData.cells, assuranceData.scenarios);
         grid.redteamRounds = assuranceData.redteamRounds ?? 0;
+        if (assuranceData.redteamStopReason) grid.redteamStopReason = assuranceData.redteamStopReason;
         for (const w of assuranceData.warnings ?? []) grid.addWarning(String(w));
 
         let deepApprovalGranted = false;
@@ -1353,7 +1356,12 @@ async function scanTarget(
         : {};
     const fixAvailText = availableFixes.length > 0 ? `${availableFixes.length} fix(es) available — re-run with generateFixes: true or call securecode.fix.` : '';
     const modeLabel = resolvedScanMode ? `[${resolvedScanMode} mode]` : '';
-    const summary = [modeLabel, agentResult.summary, creditText, approvalText, fixAvailText].filter(Boolean).join(' ') || agentResult.summary;
+    let safeBreakdownText = '';
+    if (assuranceResult && assuranceResult.counts.safe > 0) {
+        const c = assuranceResult.counts;
+        safeBreakdownText = `${c.safe} judged safe: ${c.safeTested} by attack test, ${c.safeTraced} by reading the deciding code, ${c.safeReasoning} by reasoning.`;
+    }
+    const summary = [modeLabel, agentResult.summary, creditText, approvalText, safeBreakdownText, fixAvailText].filter(Boolean).join(' ') || agentResult.summary;
 
     return {
         agentSummary: agentResult.summary,
@@ -1818,6 +1826,7 @@ function mergeSegmentResults(
                 mergedAssurance.cells.push(...cells);
                 mergedAssurance.scenarios.push(...scenarios);
                 mergedAssurance.redteamRounds = Math.max(mergedAssurance.redteamRounds, r.assurance.redteamRounds ?? 0);
+                if (r.assurance.redteamStopReason && !mergedAssurance.redteamStopReason) mergedAssurance.redteamStopReason = r.assurance.redteamStopReason;
                 const a = mergedAssurance.attackTests;
                 const b = r.assurance.attackTests;
                 if (b) {

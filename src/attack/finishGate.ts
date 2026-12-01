@@ -319,12 +319,14 @@ export interface FinishGateInput {
     evidenceGate?: EvidenceGateInput;
     assuranceGate?: AssuranceGateInput;
     transcript?: AgentScanTranscriptStep[];
+    unreadRangeRejections?: number;
 }
 
 export interface AssuranceGateInput {
     problems: GridGateProblems;
     isFullyClosed: boolean;
     redteamDone: boolean;
+    weakCellRejections?: number;
 }
 
 export const INVESTIGATION_FLOOR_FRACTION = 0.5;
@@ -390,10 +392,12 @@ function evaluateEvidenceChecks(
     const uncoveredLines = uncovered.reduce((sum, r) => sum + (r.end - r.start + 1), 0);
     const highPriorityUnread = content ? uncovered.filter(r => rangeHasHighPriorityCode(content, r)) : [];
 
+    let floorFired = false;
     if (content && targetLines > 0) {
         const coveredFraction = (targetLines - uncoveredLines) / targetLines;
         if (coveredFraction < INVESTIGATION_FLOOR_FRACTION && highPriorityUnread.length > 0) {
             const first = highPriorityUnread[0];
+            floorFired = true;
             reasons.push({
                 code: 'investigation-floor',
                 description: `Only ${Math.round(coveredFraction * 100)}% of lines ${formatRange(targetRange)} have been read, and unread security-relevant code remains (first: lines ${formatRange(first)}). Read more of the target before finishing.`,
@@ -403,10 +407,12 @@ function evaluateEvidenceChecks(
 
     if (canReject && highPriorityUnread.length > 0) {
         const range = highPriorityUnread[0];
-        reasons.push({
-            code: 'high-priority-unread-range',
-            description: `Unread range lines ${range.start}-${range.end} contains security-relevant code (auth, exec, token, etc.)`,
-        });
+        if ((input.unreadRangeRejections ?? 0) < 1 || floorFired) {
+            reasons.push({
+                code: 'high-priority-unread-range',
+                description: `Unread range lines ${range.start}-${range.end} contains security-relevant code (auth, exec, token, etc.)`,
+            });
+        }
         coverageGaps.push({
             title: `Unread high-priority range: lines ${range.start}-${range.end} of ${target.filePath}`,
             detail: `This unread range contains security-relevant code (authentication, authorization, command execution, or token handling). Vulnerabilities in this range were not checked.`,
@@ -769,18 +775,23 @@ export function evaluateFinishGate(input: FinishGateInput): FinishGateResult {
             for (const range of uncoveredRanges) {
                 const hasHighPriority = rangeHasHighPriorityCode(target.fileContent, range);
                 if (hasHighPriority) {
-                    reasons.push({
-                        code: 'high-priority-unread-range',
-                        description: `Unread range lines ${range.start}-${range.end} contains security-relevant code (auth, exec, token, etc.)`,
-                    });
-                    coverageGaps.push({
+                    const unreadGap: FinishGateCoverageGap = {
                         title: `Unread high-priority range: lines ${range.start}-${range.end} of ${target.filePath}`,
                         detail: `This unread range contains security-relevant code (authentication, authorization, command execution, or token handling). Vulnerabilities in this range were not checked.`,
                         file: target.filePath,
                         requiredEvidence: [`Read lines ${range.start}-${range.end} and analyze for vulnerabilities`],
                         suggestedNextAction: 'read_file',
                         priority: 'high',
-                    });
+                    };
+                    if ((input.unreadRangeRejections ?? 0) >= 1) {
+                        coverageGaps.push(unreadGap);
+                    } else {
+                        reasons.push({
+                            code: 'high-priority-unread-range',
+                            description: `Unread range lines ${range.start}-${range.end} contains security-relevant code (auth, exec, token, etc.)`,
+                        });
+                        coverageGaps.push(unreadGap);
+                    }
                     break;
                 }
             }
@@ -805,10 +816,21 @@ export function evaluateFinishGate(input: FinishGateInput): FinishGateResult {
             }
         }
         for (const cell of assuranceGate.problems.weak.slice(0, 5)) {
-            reasons.push({
-                code: 'assurance-weak-cell',
-                description: `Risk ${cell.risk} safe cell ${cell.id} needs traced or tested closure (currently ${cell.closure ?? 'none'}): ${cell.title}`,
-            });
+            if ((assuranceGate.weakCellRejections ?? 0) >= 1) {
+                coverageGaps.push({
+                    title: `Weak closure for risk-${cell.risk} cell: ${cell.id} judged safe by ${cell.closure ?? 'reasoning'} only`,
+                    detail: `Grid cell ${cell.id} (${cell.attackType}, risk ${cell.risk}): ${cell.title} — judged safe by ${cell.closure ?? 'reasoning'} only, without traced or tested closure.`,
+                    file: target.filePath,
+                    requiredEvidence: [`Provide traced or tested closure for cell ${cell.id}`],
+                    suggestedNextAction: 'read_file',
+                    priority: 'high',
+                });
+            } else {
+                reasons.push({
+                    code: 'assurance-weak-cell',
+                    description: `Risk ${cell.risk} safe cell ${cell.id} needs traced or tested closure (currently ${cell.closure ?? 'none'}): ${cell.title}`,
+                });
+            }
         }
     }
 

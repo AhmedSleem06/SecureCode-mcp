@@ -160,3 +160,50 @@ describe('split-file cell assignment', () => {
         expect(scope2.has('c1')).toBe(true);
     });
 });
+
+describe('assurance-weak-cell reject-once then gap', () => {
+    it('first finish with a risk-5 safe reasoning cell → REJECTED (correct behaviour still passes)', () => {
+        const input = makeBaseInput({
+            assuranceGate: {
+                problems: { open: [], weak: [cell('c1', 5, { status: 'safe', closure: 'reasoning', attackType: 'idor' })] },
+                isFullyClosed: true,
+                redteamDone: true,
+            },
+        });
+        const result = evaluateFinishGate(input);
+        expect(result.accepted).toBe(false);
+        const weakReasons = result.reasons.filter(r => r.code === 'assurance-weak-cell');
+        expect(weakReasons.length).toBe(1);
+        expect(weakReasons[0].description).toContain('Risk 5');
+    });
+
+    it('second finish with weakCellRejections: 1 → ACCEPTED with coverage gap', () => {
+        const input = makeBaseInput({
+            assuranceGate: {
+                problems: { open: [], weak: [cell('c1', 5, { status: 'safe', closure: 'reasoning', attackType: 'idor' })] },
+                isFullyClosed: true,
+                redteamDone: true,
+                weakCellRejections: 1,
+            },
+        });
+        const result = evaluateFinishGate(input);
+        expect(result.reasons.filter(r => r.code === 'assurance-weak-cell')).toHaveLength(0);
+        expect(result.accepted).toBe(true);
+        const gaps = result.coverageGaps ?? [];
+        expect(gaps.some(g => g.title.includes('c1') && g.title.includes('reasoning'))).toBe(true);
+    });
+
+    it('open cells are still rejected regardless of weakCellRejections (unchanged)', () => {
+        const input = makeBaseInput({
+            assuranceGate: {
+                problems: { open: [cell('c1', 5)], weak: [] },
+                isFullyClosed: false,
+                redteamDone: false,
+                weakCellRejections: 5,
+            },
+        });
+        const result = evaluateFinishGate(input);
+        expect(result.accepted).toBe(false);
+        expect(result.reasons.some(r => r.code === 'assurance-open-cell')).toBe(true);
+    });
+});

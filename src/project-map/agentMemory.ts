@@ -485,14 +485,28 @@ function pruneExpired(memory: AgentMemory): void {
  * Format agent memory into a string block for injection into the agent's
  * target context. Returns empty string if no memory.
  */
-export function formatMemoryForPrompt(memory: AgentMemory): string {
+export function formatMemoryForPrompt(memory: AgentMemory, opts?: { files?: string[]; maxChars?: number }): string {
+    const fileSet = opts?.files ? new Set(opts.files) : null;
+    const maxChars = opts ? (opts.maxChars ?? 6000) : Infinity;
     const hasFps = memory.falsePositives.length > 0;
     const hasFacts = memory.knownFacts.length > 0;
-    const openNotes = memory.investigationNotes.filter(n => n.status === 'open');
-    const openGaps = memory.coverageGaps.filter(g => g.status === 'open');
-    const staleNotes = memory.investigationNotes.filter(n => n.status === 'stale');
-    const staleGaps = memory.coverageGaps.filter(g => g.status === 'stale');
+    let openNotes = memory.investigationNotes.filter(n => n.status === 'open');
+    let openGaps = memory.coverageGaps.filter(g => g.status === 'open');
+    let staleNotes = memory.investigationNotes.filter(n => n.status === 'stale');
+    let staleGaps = memory.coverageGaps.filter(g => g.status === 'stale');
+    if (fileSet) {
+        const keep = (file: string | undefined) => !file || fileSet.has(file);
+        openNotes = openNotes.filter(n => keep(n.file));
+        openGaps = openGaps.filter(g => keep(g.file));
+        staleNotes = staleNotes.filter(n => keep(n.file));
+        staleGaps = staleGaps.filter(g => keep(g.file));
+    }
     if (!hasFps && !hasFacts && openNotes.length === 0 && openGaps.length === 0 && staleNotes.length === 0 && staleGaps.length === 0) return '';
+
+    if (opts) {
+        openNotes.sort((a, b) => new Date(b.lastSeenAt).getTime() - new Date(a.lastSeenAt).getTime());
+        openGaps.sort((a, b) => new Date(b.lastSeenAt).getTime() - new Date(a.lastSeenAt).getTime());
+    }
 
     const lines: string[] = ['Workspace memory (from previous scans in this workspace):'];
 
@@ -540,5 +554,7 @@ export function formatMemoryForPrompt(memory: AgentMemory): string {
         staleGaps.forEach(g => lines.push(`  - [gap] ${g.title} (${g.file || 'unknown'})`));
     }
 
-    return lines.join('\n');
+    const full = lines.join('\n');
+    if (full.length <= maxChars) return full;
+    return full.slice(0, full.lastIndexOf('\n', maxChars) > 0 ? full.lastIndexOf('\n', maxChars) : maxChars);
 }
