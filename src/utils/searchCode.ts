@@ -19,6 +19,7 @@ export interface SearchResult {
     hits: SearchHit[];
     total: number;
     truncated: boolean;
+    hiddenTestHits?: number;
 }
 
 const MAX_HITS = 50;
@@ -139,6 +140,15 @@ async function searchWithGrep(
     return hits;
 }
 
+const TEST_PATH = /(^|\/)(__tests__|__mocks__|tests?|spec|e2e)\/|\.(test|spec)\.[cm]?[jt]sx?$|_test\.(go|py)$|(^|\/)test_[^/]+\.py$/i;
+
+export function orderHits(hits: SearchHit[], maxHits = MAX_HITS): { hits: SearchHit[]; hiddenTestHits: number } {
+    const prod = hits.filter(h => !TEST_PATH.test(h.path));
+    const tests = hits.filter(h => TEST_PATH.test(h.path));
+    const shown = [...prod, ...tests].slice(0, maxHits);
+    return { hits: shown, hiddenTestHits: tests.length - shown.filter(h => TEST_PATH.test(h.path)).length };
+}
+
 export async function searchCode(
     workspaceRoot: string,
     pattern: string,
@@ -153,10 +163,10 @@ export async function searchCode(
     }
 
     const total = hits.length;
+    const ordered = orderHits(hits);
     const truncated = total > MAX_HITS;
-    if (truncated) hits = hits.slice(0, MAX_HITS);
 
-    return { hits, total, truncated };
+    return { hits: ordered.hits, total, truncated, hiddenTestHits: ordered.hiddenTestHits };
 }
 
 export function formatSearchResult(result: SearchResult): string {
@@ -169,6 +179,9 @@ export function formatSearchResult(result: SearchResult): string {
     let output = lines.join('\n');
     if (result.truncated) {
         output += `\n… (${result.total} total matches, showing first ${MAX_HITS})`;
+    }
+    if (result.hiddenTestHits && result.hiddenTestHits > 0) {
+        output += `\n… (${result.hiddenTestHits} test-file match(es) not shown; search with a glob such as "**/*.test.ts" to see them)`;
     }
     return output;
 }
