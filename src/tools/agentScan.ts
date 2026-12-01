@@ -1201,6 +1201,7 @@ async function scanTarget(
     }
 
     let assuranceResult: AssuranceResult | undefined;
+    let reviewCellNotes: string[] = [];
     const assuranceData = (agentResult as any).assurance as AssuranceResult | undefined;
     if (assuranceData && assuranceData.cells && assuranceData.cells.length > 0) {
         const grid = new GridState(assuranceData.cells, assuranceData.scenarios);
@@ -1266,28 +1267,9 @@ async function scanTarget(
                 provenFindings,
                 (cellId) => grid.getCell(cellId)?.risk,
             );
-            if (merged.length > 0 && scanRunId) {
-                try {
-                    const attackCellNotes = (attackOutcome.exploitedFindings ?? [])
-                        .map(ef => grid.getCell(ef.cellId)?.note)
-                        .filter((n): n is string => !!n);
-                    const reviewCost = await reviewAttackTestFindings({
-                        client,
-                        runId: scanRunId,
-                        filePath: filePath || 'inline-code',
-                        language,
-                        code,
-                        findings: merged.map(m => m.target),
-                        investigationNotes: (agentResult.investigationNotes ?? []).map((n: any) => ({ title: n.title, detail: n.detail })),
-                        cellNotes: attackCellNotes.length > 0 ? attackCellNotes : undefined,
-                    });
-                    if (reviewCost.costUsd > 0) {
-                        verifyTracker.costSpentUsd += reviewCost.costUsd;
-                    }
-                } catch (reviewErr: any) {
-                    grid.addWarning(`Attack finding review failed: ${reviewErr?.message || reviewErr}`);
-                }
-            }
+            reviewCellNotes = (attackOutcome.exploitedFindings ?? [])
+                .map(ef => grid.getCell(ef.cellId)?.note)
+                .filter((n): n is string => !!n);
             for (const { target, scenarioEvidence } of merged) {
 
                 if (verifyTracker.canAttemptFinding() && !abortSignal?.aborted) {
@@ -1350,6 +1332,28 @@ async function scanTarget(
     }
     if (deepScanApprovalRunId) {
         revokeSessionApproval(deepScanApprovalRunId);
+    }
+
+    if (scanRunId && provenFindings.some(f => f.aiReview?.status === 'not-reviewed')) {
+        try {
+            const reviewCost = await reviewAttackTestFindings({
+                client,
+                runId: scanRunId,
+                filePath: filePath || 'inline-code',
+                language,
+                code,
+                findings: provenFindings,
+                investigationNotes: (agentResult.investigationNotes ?? []).map((n: any) => ({ title: n.title, detail: n.detail })),
+                cellNotes: reviewCellNotes.length > 0 ? reviewCellNotes : undefined,
+            });
+            if (reviewCost.costUsd > 0) {
+                verifyTracker.costSpentUsd += reviewCost.costUsd;
+            }
+        } catch (reviewErr: any) {
+            const msg = `Finding review failed: ${reviewErr?.message || reviewErr}`;
+            if (assuranceResult && Array.isArray((assuranceResult as any).warnings)) (assuranceResult as any).warnings.push(msg);
+            console.warn(`[Agent Scan] ${msg}`);
+        }
     }
 
     dropQuestionsAnsweredByProof(provenFindings);
