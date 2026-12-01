@@ -493,4 +493,34 @@ describe('runAssuranceAttackTests', () => {
         const decision = decideScenarioVerdict(AN.exploited as any, { verdict: 'pass', output });
         expect(decision.verdict).toBe('EXPLOITED');
     });
+
+    it('3 identical ERR_MODULE_NOT_FOUND failures stop the loop and report the environment error', async () => {
+        const cells = [cell('c1', 5, 'safe', 'traced'), cell('c2', 5, 'safe', 'traced'), cell('c3', 5, 'safe', 'traced'), cell('c4', 5, 'safe', 'traced')];
+        const scenarios = [scen('s1', 'c1'), scen('s2', 'c2'), scen('s3', 'c3'), scen('s4', 'c4')];
+        const envError = { verdict: 'error', output: "Error [ERR_MODULE_NOT_FOUND]: Cannot find package '@x/y' imported from /test.mjs", exitCode: 1, backend: 'docker' };
+        mocks.runLocalTest.mockResolvedValue(envError);
+        setupApi([]);
+        const out = await runAssuranceAttackTests(baseInput(cells, scenarios));
+        expect(out.scenarioUpdates.map(u => u.test)).toEqual(['untestable', 'untestable', 'untestable', 'skipped']);
+        expect(out.scenarioUpdates[3].testNote).toContain('ERR_MODULE_NOT_FOUND');
+        expect(out.scenarioUpdates[3].testNote).toContain('@x/y');
+        expect(mocks.runLocalTest).toHaveBeenCalledTimes(6);
+    });
+
+    it('env error, env error, then BLOCKED → loop continues past the env errors (correct behaviour still passes)', async () => {
+        const cells = [cell('c1', 5, 'safe', 'traced'), cell('c2', 5, 'safe', 'traced'), cell('c3', 5, 'safe', 'traced'), cell('c4', 5, 'safe', 'traced')];
+        const scenarios = [scen('s1', 'c1'), scen('s2', 'c2'), scen('s3', 'c3'), scen('s4', 'c4')];
+        const envError = { verdict: 'error', output: "Error [ERR_MODULE_NOT_FOUND]: Cannot find package '@x/y' imported from /test.mjs", exitCode: 1, backend: 'docker' };
+        mocks.runLocalTest
+            .mockResolvedValueOnce(envError)
+            .mockResolvedValueOnce(envError)
+            .mockResolvedValueOnce(envError)
+            .mockResolvedValueOnce(envError)
+            .mockResolvedValueOnce(BLOCKED_RUN)
+            .mockResolvedValueOnce(BLOCKED_RUN);
+        setupApi([AN.blocked, AN.blocked]);
+        const out = await runAssuranceAttackTests(baseInput(cells, scenarios));
+        expect(out.scenarioUpdates.map(u => u.test)).toEqual(['untestable', 'untestable', 'blocked', 'blocked']);
+        expect(mocks.runLocalTest).toHaveBeenCalledTimes(6);
+    });
 });

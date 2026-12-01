@@ -67,6 +67,7 @@ function getAssuranceMaxUsd(): number {
 
 function classifyFailure(result: ScenarioRunResult): string {
     if (result.test === 'untestable') {
+        if (result.failureCode) return `env:${result.failureCode}`;
         const note = result.note;
         if (/safety check|blocked/i.test(note)) return 'safety-check';
         if (/cannot find module|cannot resolve|module not found|import error/i.test(note)) return 'module-load';
@@ -223,6 +224,7 @@ interface ScenarioRunResult {
     rounds: ProofArtifactRound[];
     stop?: 'budget' | 'sandbox' | 'cancelled';
     repeatable?: boolean;
+    failureCode?: string;
 }
 
 interface RunEnv {
@@ -279,6 +281,7 @@ async function runScenarioTest(env: RunEnv, cell: GridCell, scenario: Scenario):
     const evidence = cellEvidenceText(cell);
     const why = cellNotes(cell);
     let lastNote = 'test could not be run';
+    let lastFailureCode: string | undefined;
 
     for (let attempt = 1; attempt <= ASSURANCE_MAX_ATTEMPTS; attempt++) {
         if (input.signal?.aborted) return { test: 'skipped', note: 'Cancelled before the attack test finished.', failureLine: null, rounds, stop: 'cancelled' };
@@ -337,6 +340,10 @@ async function runScenarioTest(env: RunEnv, cell: GridCell, scenario: Scenario):
             signal: input.signal,
         });
         rounds.push({ round: attempt, testScript, setupScript, runner, verdict: run.verdict, output: run.output });
+
+        const envCodeMatch = /\b(ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND|ERR_UNKNOWN_FILE_EXTENSION|ERR_PACKAGE_PATH_NOT_EXPORTED)\b/.exec(run.output);
+        const pkg = envCodeMatch ? /Cannot find (?:package|module) '([^']+)'/.exec(run.output)?.[1] : undefined;
+        lastFailureCode = envCodeMatch ? `${envCodeMatch[1]}${pkg ? ':' + pkg : ''}` : undefined;
 
         if (run.verdict === 'sandbox-unavailable') {
             return { test: 'skipped', note: 'No sandbox is available to run attack tests.', failureLine: null, rounds, stop: 'sandbox' };
@@ -419,7 +426,7 @@ async function runScenarioTest(env: RunEnv, cell: GridCell, scenario: Scenario):
         if (!decision.retryable) break;
         previousErrors.push(`Attempt ${attempt}: result was UNTESTABLE — ${decision.reason}. Output: ${run.output.slice(0, 600)}`);
     }
-    return { test: 'untestable', note: `Attack test could not exercise the code: ${lastNote}`, failureLine: null, rounds };
+    return { test: 'untestable', note: `Attack test could not exercise the code: ${lastNote}`, failureLine: null, rounds, failureCode: lastFailureCode };
 }
 
 function apiFailure(err: unknown, rounds: ProofArtifactRound[], signal?: AbortSignal): ScenarioRunResult {
@@ -702,7 +709,11 @@ export async function runAssuranceAttackTests(input: AssuranceAttackTestInput): 
                     lastFailureClass = cls;
                 }
                 if (consecutiveUntestable >= ASSURANCE_CONSECUTIVE_UNTESTABLE_LIMIT) {
-                    markRest(i + 1, 'skipped', `Stopped: the previous ${ASSURANCE_CONSECUTIVE_UNTESTABLE_LIMIT} tests failed the same way (${lastFailureClass}).`);
+                    const envMatch = /^env:([A-Z_]+)(?::(.+))?$/.exec(lastFailureClass);
+                    const stopNote = envMatch
+                        ? `Stopped: attack tests couldn't run in this environment (${envMatch[1]}${envMatch[2] ? ' ' + envMatch[2] : ''}).`
+                        : `Stopped: the previous ${ASSURANCE_CONSECUTIVE_UNTESTABLE_LIMIT} tests failed the same way (${lastFailureClass}).`;
+                    markRest(i + 1, 'skipped', stopNote);
                     break;
                 }
             } else {
