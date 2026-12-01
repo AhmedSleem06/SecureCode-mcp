@@ -1,6 +1,6 @@
 {
   "name": "@securecode-ai/mcp",
-  "version": "0.13.0",
+  "version": "0.13.1",
   "description": "Standalone SecureCode MCP server: an AI security investigator for AI coding assistants that proves findings with sandbox tests, plus secrets and dependency checks and verified fixes.",
   "main": "dist/index.js",
   "bin": {
